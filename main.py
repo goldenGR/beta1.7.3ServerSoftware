@@ -1,0 +1,682 @@
+from datetime import datetime
+import socket
+import struct
+import os
+import threading
+import zlib
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+host = ''
+port = 25565
+
+# BASIC START
+s.bind((host, port))
+s.listen(5)
+
+# Player structure
+{
+    socket:
+        {
+            "username": "username",
+            "x": 1,
+            "y": 1,
+            "z": 1,
+            "yaw": 0,
+            "pitch": 0,
+            "EID": 0,
+            "zombie": False
+        }
+}
+
+onlinePlayers = {}
+players_lock = threading.Lock()
+EID = 1
+
+playerColors = {
+    "golden": "§6",
+    "golden2": "§d"
+}
+
+def log(msg):
+    print(f"{datetime.now()} | {msg}")
+
+def getPlayerByUsername( username):
+    for sock, data in onlinePlayers.items():
+        if data["username"] == username:
+            return sock, data
+    return None, None
+
+def build_chunk():
+    blocks = bytearray(16 * 16 * 128)
+    metadata = bytearray(16384)
+    blocklight = bytearray(16384)
+    skylight = bytearray(16384)
+
+    # Block layout: YZX
+    for x in range(16):
+        for z in range(16):
+            for y in range(128):
+                index = y + (z * 128) + (x * 128 * 16)
+
+                if y == 63:
+                    blocks[index] = 2       # Grass
+                elif 60 <= y < 63:
+                    blocks[index] = 3       # Dirt
+                elif y < 60:
+                    blocks[index] = 1       # Stone
+
+                # Sky lighting: 15 above the surface
+                if y > 63:
+                    light_index = index // 2
+                    if index % 2 == 0:
+                        skylight[light_index] |= 0x0F
+                    else:
+                        skylight[light_index] |= 0xF0
+
+    return (blocks, metadata, blocklight, skylight)
+
+chunk = build_chunk()
+
+def setBlock(x,y,z, block=0):
+    if not (0 <= x < 16 and 0 <= y < 128 and 0 <= z < 16):
+        return 0
+
+    b, m, bl, sl = chunk
+    index = y + (z * 128) + (x * 128 * 16)
+    b[index] = block
+
+    # Bye bye metadata
+    mi = index // 2
+    if index % 2 == 0:
+        m[mi] &= 0xF0
+    else:
+        m[mi] &= 0x0F
+
+    return 1
+
+def random_hex_string(length=6):
+    return os.urandom(length).hex()
+
+def recv_exact(sock, length):
+    data = b""
+
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+
+        if not chunk:
+            raise ConnectionError("Client disconnected")
+
+        data += chunk
+
+    return data
+
+def read_byte(sock):
+    return struct.unpack(">B", recv_exact(sock, 1))[0]
+
+def read_bool(sock):
+    return struct.unpack(">?", recv_exact(sock, 1))[0]
+
+def read_int(sock):
+    return struct.unpack(">i", recv_exact(sock, 4))[0]
+
+def read_float(sock):
+    return struct.unpack(">f", recv_exact(sock, 4))[0]
+
+def read_long(sock):
+    return struct.unpack(">q", recv_exact(sock, 8))[0]
+
+def read_double(sock):
+    return struct.unpack(">d", recv_exact(sock, 8))[0]
+
+def read_string16(sock):
+    length = struct.unpack(">H", recv_exact(sock, 2))[0]
+    return recv_exact(sock, length * 2).decode("utf-16-be")
+
+def write_string16(s):
+    return struct.pack(">H", len(s)) + s.encode("utf-16-be")
+
+def buildLoginResponse():
+    packetId = 0x01
+    entityId = 80085
+    unknown = ""
+    mapSeed = 971768181197178410
+    dimension = 0
+
+    unknown_bytes = unknown.encode("utf-16-be")
+
+    payload = (
+        struct.pack(">i", entityId) +
+        struct.pack(">h", len(unknown_bytes) // 2) +
+        unknown_bytes +
+        struct.pack(">qb", mapSeed, dimension)
+    )
+    return struct.pack(">B", packetId) + payload
+
+def buildHandshakeResponse():
+    packetId = 0x02
+    connectionHash = "-"
+    connectionHash = connectionHash.encode("utf-16-be")
+    payload = struct.pack(">h", len(connectionHash) // 2) + connectionHash
+    return struct.pack(">B", packetId) + payload
+
+def buildSpawnPosition():
+    packetId = 0x06
+    x = 0
+    y = 66
+    z = 0
+
+    payload = (
+        struct.pack(">i", x) +
+        struct.pack(">i", y) +
+        struct.pack(">i", z) 
+    )
+    return struct.pack(">B", packetId) + payload
+
+def buildPreChunk():
+    packetId = 0x32;
+    x = 0
+    z = 0
+    mode = 1
+    payload = (struct.pack(">ii?", x, z, mode))
+    
+    return struct.pack(">B", packetId) + payload
+
+def buildMapChunk():
+    x = 0
+    z = 0
+    b, m, bl, sl  = chunk
+    raw = bytes(b+m+bl+sl)
+    compressed = zlib.compress(raw)
+
+    packet_id = 0x33
+
+    header = struct.pack(
+        ">iihBBBi",
+        x * 16,       
+        0,            
+        z * 16,      
+        15,           
+        127,          
+        15,           
+        len(compressed)
+    )
+
+    return bytes([packet_id]) + header + compressed
+
+def buildPlayerPositionAndLook():
+    packet_id = 0x0D
+
+    x = 5
+    y = 66
+    stance = y + 1.62
+    z = 5
+    yaw = 0.0
+    pitch = 0.0
+    onGround = 1
+
+    payload = struct.pack(
+        ">ddddff?",
+        x,
+        stance,
+        y,
+        z,
+        yaw,
+        pitch,
+        onGround    
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildExplosion(x,y,z):
+    packet_id = 0x3C
+
+    radius = 3
+
+    offsets = [
+        (dx, dy, dz)
+        for dx in range(-radius, radius + 1)
+        for dy in range(-radius, radius + 1)
+        for dz in range(-radius, radius + 1)
+        if dx*dx + dy*dy + dz*dz <= radius*radius
+    ]
+    records = b"".join(struct.pack(">bbb", dx, dy, dz) for dx, dy, dz in offsets)
+    count = len(offsets)   # derive it, don't hardcode it
+
+    payload = struct.pack(
+        ">dddfi",
+        x,
+        y,
+        z,
+        radius,
+        count,
+    )
+
+    return bytes([packet_id]) + payload + records
+
+def buildBlockChange(x, y, z, blockId, blockData):
+    packet_id = 0x35
+
+    payload = struct.pack(
+        ">iBiBB",
+        x,
+        y,
+        z,  
+        blockId,
+        blockData 
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildEntity(EID):
+    packet_id = 0x1e
+
+    payload = struct.pack(
+        ">i",
+        EID
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildMobSpawn(EID, type, x, y, z, yaw, pitch, dataStream=0x7F):
+    packet_id = 0x18
+
+    payload = struct.pack(
+        ">iBiiiBBB",
+        EID,
+        type,
+        int(x * 32),
+        int(y * 32),
+        int(z * 32),
+        int(yaw * 256 / 360) & 0xFF,
+        int(pitch * 256 / 360) & 0xFF,
+        dataStream,
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildEntityTeleport(EID, x, y, z, yaw, pitch):
+    packet_id = 0x22
+
+    payload = struct.pack(
+        ">iiiiBB",
+        EID,
+        int(x * 32),
+        int(y * 32),
+        int(z * 32),
+        int(yaw * 256 / 360) & 0xFF,
+        int(pitch * 256 / 360) & 0xFF,
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildDestroyEntity(EID):
+    packet_id = 0x1D
+
+    payload = struct.pack(
+        ">i",
+        EID,
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildNamedEntitySpawn(EID, name, x, y, z, yaw, pitch, currentItem=0):
+    packet_id = 0x14
+
+    payload = (
+        struct.pack(
+            ">iH",
+            EID,
+            len(name),
+        ) 
+        + name.encode("utf-16-be") 
+        + struct.pack(
+            ">iiiBBh",
+            int(x * 32),
+            int(y * 32),
+            int(z * 32),
+            int(yaw * 256 / 360) & 0xFF,
+            int(pitch * 256 / 360) & 0xFF,
+            max(0, currentItem),                       
+        )
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildEntityEquipment(EID, slot, ID, dmg):
+    packet_id = 0x05
+
+    payload = struct.pack(
+        ">ihhh",
+        EID,
+        slot,
+        ID,
+        dmg
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildAnimation(EID, animate):
+    packet_id = 0x12
+
+    payload = struct.pack(
+        ">iB",
+        EID,
+        animate,
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildPickupSpawn(EID, item, count, damage, x, y, z, rotation, pitch, roll):
+    packet_id = 0x15
+
+    payload = struct.pack(
+        ">ihBhiiiBBB",
+        EID,
+        item,
+        count,
+        damage,
+        int(x * 32),     
+        int(y * 32),     
+        int(z * 32), 
+        rotation,
+        pitch,
+        roll
+    )
+
+    return bytes([packet_id]) + payload
+
+def broadCast(packet, exclude=None):
+    with players_lock:
+        targets = list(onlinePlayers.items())
+
+    for s, p in targets:
+        if s is exclude:
+            continue
+        try:
+            s.sendall(packet)
+        except OSError:
+            pass
+
+def handle_packet(sock, packet_id):
+    global EID
+    global onlinePlayers
+
+    p = onlinePlayers.get(sock)  # None until the login packet registers them
+    username = p["username"] if p else None
+
+    if packet_id == 0xff:
+        return "disconnect"
+    
+    if packet_id == 0x00:
+        return bytes([0x00])
+    
+    if packet_id == 0x01:
+        log("Received Login")
+
+        protocolVersion = read_int(sock)
+        username = read_string16(sock)
+        mapSeed = read_long(sock)
+        dimension = read_byte(sock)
+
+        log(f"{username} is logging into the server")
+
+        # Load world
+        response = buildLoginResponse()
+        sock.sendall(response)
+        sock.sendall(buildPreChunk())
+        sock.sendall(buildMapChunk())
+        sock.sendall(buildSpawnPosition())
+        sock.sendall(buildPlayerPositionAndLook())
+
+        # Setup player
+        with players_lock:
+            if sock in onlinePlayers or any(p["username"] == username for p in onlinePlayers.values()):
+                return "disconnect"
+
+            eid = EID
+            EID += 1
+            onlinePlayers[sock] = {
+                "username": username,
+                "x": 0, "y": 66, "z": 0,
+                "yaw": 0, "pitch": 0, "EID": eid,
+                "zombie": False
+            }
+
+        # Send player model to all online players
+        if onlinePlayers[sock]["zombie"] == True:
+            broadCast(buildMobSpawn(eid, 54, 0, 66, 0, 0, 0), sock)
+        else:
+            broadCast(buildNamedEntitySpawn(eid, f"{playerColors.get(username, '')}{username}", 0, 66, 0, 0, 0), sock)
+            broadCast(buildEntityEquipment(eid, 0, -1, 0), sock)
+            broadCast(buildEntityEquipment(eid, 1, -1, 0), sock)
+            broadCast(buildEntityEquipment(eid, 2, -1, 0), sock)
+            broadCast(buildEntityEquipment(eid, 3, -1, 0), sock)
+            broadCast(buildEntityEquipment(eid, 4, -1, 0), sock)
+
+        # Load unloaded players for self.
+        with players_lock:
+            others = [o for s, o in onlinePlayers.items() if s is not sock]
+        for o in others:
+            _x           = o["x"]
+            _y           = o["y"]
+            _z           = o["z"]
+            _yaw         = o["yaw"]
+            _pitch       = o["pitch"]
+            _username    = o["username"]
+            _EID         = o["EID"]
+
+            if o["zombie"] == True:
+                sock.sendall(buildMobSpawn(_EID, 54, _x, _y, _z, _yaw, _pitch))
+            else:
+                sock.sendall(buildNamedEntitySpawn(_EID, f"{playerColors.get(_username, '')}{_username}", _x, _y, _z, _yaw, _pitch))
+
+                sock.sendall(buildEntityEquipment(_EID, 0, -1, 0))
+                sock.sendall(buildEntityEquipment(_EID, 1, -1, 0))
+                sock.sendall(buildEntityEquipment(_EID, 2, -1, 0))
+                sock.sendall(buildEntityEquipment(_EID, 3, -1, 0))
+                sock.sendall(buildEntityEquipment(_EID, 4, -1, 0))
+
+        broadCast(struct.pack(">B", 0x03) + write_string16(f"§3{username} joined the server!")) # Broad cust join message
+
+        return None
+    
+    if packet_id == 0x02:
+        log("Received handshake")
+        username = read_string16(sock)
+        return buildHandshakeResponse()
+
+    if p is None:
+        return "disconnect"
+    
+    # Chat
+    if packet_id == 0x03:
+        message = read_string16(sock)
+        player  = onlinePlayers[sock]
+        
+        log(f"Chat Message: @{username}: {message}")
+
+        if message.startswith("/"):
+            eid     = player["EID"]
+            _x      = player["x"]
+            _y      = player["y"]
+            _z      = player["z"]
+            _yaw    = player["yaw"]
+            _pitch  = player["pitch"]
+
+            if message == "/zombie":
+                if player is None:
+                    return "disconect"
+                
+                broadCast(buildDestroyEntity(eid), sock)
+                
+                if player["zombie"] == True:
+                    broadCast(buildNamedEntitySpawn(eid, f"{playerColors.get(username, '')}{username}", _x, _y, _z, _yaw, _pitch), sock)
+                    broadCast(buildEntityEquipment(eid, 0, -1, 0), sock)
+                    broadCast(buildEntityEquipment(eid, 1, -1, 0), sock)
+                    broadCast(buildEntityEquipment(eid, 2, -1, 0), sock)
+                    broadCast(buildEntityEquipment(eid, 3, -1, 0), sock)
+                    broadCast(buildEntityEquipment(eid, 4, -1, 0), sock)
+
+                else:
+                    broadCast(buildMobSpawn(eid, 54, _x, _y, _z, _yaw, _pitch), sock)
+
+                player["zombie"] = not player["zombie"]
+            if message == "/explosion":
+                broadCast(buildExplosion(_x, _y, _z))
+
+            if message.startswith("/msg"):
+                args = message.split(" ")
+
+                if len(args) < 3:
+                    sock.sendall(struct.pack(">B", packet_id) + write_string16("§4 Error: Please Specify a player & a message to send."))
+                    return None
+                
+                target  = args[1]
+                msg = " ".join(args[2:])
+                s, d    = getPlayerByUsername(target)
+
+                if s is None or d is None:
+                    sock.sendall(struct.pack(">B", packet_id) + write_string16("§4 Error: Please Specify an online player."))
+                    return None
+                
+                if target != " " and msg != " ":
+                    pack = struct.pack(">B", packet_id) + write_string16(f"§5 [@{username}§6 -> §5@{target}]§r: {msg}")
+
+                    sock.sendall(pack)
+                    s.sendall(pack)
+
+            if message == "/list":
+                oPList = []
+                for sock, data in onlinePlayers.items():
+                    oPList.append(f"@{playerColors.get(data["username"], '')}{data["username"]}§r")
+                sock.sendall(struct.pack(">B", packet_id) + write_string16(f"| Online Players ({len(oPList)}) | {" ".join(oPList)}"))
+
+            return None
+        
+        message = f"@{playerColors.get(username, '')}{username}§r: {message}"
+        broadCast(struct.pack(">B", packet_id) + write_string16(message))
+        return None
+    
+    if packet_id == 0x0A:
+        onGround = read_bool(sock)
+        return None
+    
+    if packet_id == 0x0B:
+        x = read_double(sock)
+        y = read_double(sock)
+        stance = read_double(sock)
+        z = read_double(sock)
+        onGround = read_bool(sock)
+
+        p["x"] = x
+        p["y"] = y
+        p["z"] = z
+        broadCast(buildEntityTeleport(p["EID"], x, y, z, p["yaw"], p["pitch"]), sock)
+        return None
+    
+    if packet_id == 0x0C:
+        yaw = read_float(sock)
+        pitch = read_float(sock)
+        onGround = read_bool(sock)
+
+        p["yaw"] = yaw
+        p["pitch"] = pitch
+
+        broadCast(buildEntityTeleport(p["EID"], p["x"], p["y"], p["z"], yaw, pitch), sock)
+
+        return None
+
+    if packet_id == 0x0D:
+        x = read_double(sock)
+        y = read_double(sock)
+        stance = read_double(sock)
+        z = read_double(sock)
+        yaw = read_float(sock)
+        pitch = read_float(sock)
+        onGround = read_bool(sock)
+
+        p["x"] = x
+        p["y"] = y
+        p["z"] = z
+        p["yaw"] = yaw
+        p["pitch"] = pitch
+
+        broadCast(buildEntityTeleport(p["EID"], x, y, z, yaw, pitch), sock)
+
+        return None
+
+    if packet_id == 0x12:
+        id = read_int(sock)
+        animate = read_byte(sock)
+        if onlinePlayers[sock]["zombie"] == False:
+            broadCast(buildAnimation(onlinePlayers[sock]["EID"], animate))
+        return None
+
+    if packet_id == 0x13:
+        id = read_int(sock)
+        state = read_byte(sock)
+        if state == 1: state = 104
+        if state == 2: state = 105
+        if state == 3: state = 3
+
+        if onlinePlayers[sock]["zombie"] == False:
+            broadCast(buildAnimation(onlinePlayers[sock]["EID"], state))
+        return None
+
+    if packet_id == 0x0e:
+        status = read_byte(sock)
+        x      = read_int(sock)
+        y = read_byte(sock)
+        z = read_int(sock)
+        face = read_byte(sock)
+        # print(x,y,z)
+        if status == 2:
+            #sock.sendall(buildExplosion(x,y,z))
+            if setBlock(x,y,z,0) != 0:
+                broadCast(buildBlockChange(x,y,z,0,0))
+                eid = EID
+                EID += 1
+                broadCast(buildPickupSpawn(eid, 3, 1, 1, x, y+1, z, 1, 1, 1))
+            #sock.sendall(buildBlockChange(x,y,z,0,0))
+        return None
+
+
+    if packet_id == 0x65:
+        return None
+
+    log(f"Unknown packet id: {hex(packet_id)}")
+    sock.shutdown(socket.SHUT_WR)
+
+def handle_client(c, addr):
+    try:
+        while True:
+            try:
+                packet_id = read_byte(c)
+                result = handle_packet(c, packet_id)
+
+                if result == "disconnect":
+                    break
+
+                if result is not None:
+                    c.sendall(result)
+
+            except ConnectionError:
+                break
+    finally:
+        player = onlinePlayers.get(c)
+        if player is not None:
+            broadCast(buildDestroyEntity(player["EID"]))
+            broadCast(struct.pack(">B", 0x03) + write_string16(f"§3{player["username"]} left the server!"))
+            with players_lock:
+                onlinePlayers.pop(c, None)
+        c.close()
+
+
+def main():
+    while True:
+        c, addr = s.accept()
+        t = threading.Thread(target=handle_client, args=(c, addr), daemon=True)
+        t.start()
+
+main()

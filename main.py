@@ -1,4 +1,5 @@
 from datetime import datetime
+import math
 import socket
 import struct
 import os
@@ -25,13 +26,27 @@ s.listen(5)
             "yaw": 0,
             "pitch": 0,
             "EID": 0,
-            "zombie": False
+            "zombie": False,
+            "health": 0-20
         }
 }
 
-onlinePlayers = {}
-players_lock = threading.Lock()
-EID = 1
+# Entity structure 
+{
+    "EID":{
+        "x": 1,
+        "y": 1,
+        "z": 1,
+        "yaw": 0,
+        "pitch": 0,
+        "health": 0-20
+    }
+}
+
+entitys         = {}
+onlinePlayers   = {}
+players_lock    = threading.Lock()
+EID             = 1
 
 playerColors = {
     "golden": "§6",
@@ -47,6 +62,22 @@ def getPlayerByUsername( username):
             return sock, data
     return None, None
 
+def getEntityByEID(eid):
+    if eid in entitys:
+        return eid, entitys[eid], "entity"
+    
+    for sock, data in onlinePlayers.items():
+        if data["EID"] == eid:
+            return sock, data, "player"
+    return None, None
+
+def getSocketByData(data):
+    with players_lock:
+        for sock, d in onlinePlayers.items():
+            if d is data:
+                return sock
+    return None
+
 def build_chunk():
     blocks = bytearray(16 * 16 * 128)
     metadata = bytearray(16384)
@@ -59,6 +90,8 @@ def build_chunk():
             for y in range(128):
                 index = y + (z * 128) + (x * 128 * 16)
 
+                if y in (64, 65) and (x in (0, 15) or z in (0, 15)):
+                    blocks[index] = 85
                 if y == 63:
                     blocks[index] = 2       # Grass
                 elif 60 <= y < 63:
@@ -67,7 +100,7 @@ def build_chunk():
                     blocks[index] = 1       # Stone
 
                 # Sky lighting: 15 above the surface
-                if y > 63:
+                if y > 61:
                     light_index = index // 2
                     if index % 2 == 0:
                         skylight[light_index] |= 0x0F
@@ -136,9 +169,9 @@ def read_string16(sock):
 def write_string16(s):
     return struct.pack(">H", len(s)) + s.encode("utf-16-be")
 
-def buildLoginResponse():
+def buildLoginResponse(eid):
     packetId = 0x01
-    entityId = 80085
+    entityId = eid
     unknown = ""
     mapSeed = 971768181197178410
     dimension = 0
@@ -162,9 +195,9 @@ def buildHandshakeResponse():
 
 def buildSpawnPosition():
     packetId = 0x06
-    x = 0
+    x = 5
     y = 66
-    z = 0
+    z = 5
 
     payload = (
         struct.pack(">i", x) +
@@ -386,6 +419,50 @@ def buildPickupSpawn(EID, item, count, damage, x, y, z, rotation, pitch, roll):
 
     return bytes([packet_id]) + payload
 
+def buildUpdateHealth(health):
+    packet_id = 0x08
+
+    payload = struct.pack(
+        ">h",
+        health
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildEntityStatus(eid, status):
+    packet_id = 0x26
+
+    # Possible values: 2 (entity hurt), 3 (entity dead?), 4, 5
+    payload = struct.pack(
+        ">iB",
+        eid,
+        status
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildRespawn(world = 0):
+    packet_id = 0x09
+
+    payload = struct.pack(
+        ">B",
+        world
+    )
+
+    return bytes([packet_id]) + payload
+
+def buildEntityVelocity(eid, x, y, z):
+    packet_id = 0x1c
+    payload = struct.pack(
+        ">ihhh",
+        eid,
+        int(x),
+        int(y),
+        int(z)
+    )
+
+    return bytes([packet_id]) + payload
+
 def broadCast(packet, exclude=None):
     with players_lock:
         targets = list(onlinePlayers.items())
@@ -397,6 +474,23 @@ def broadCast(packet, exclude=None):
             s.sendall(packet)
         except OSError:
             pass
+
+def dealPlayerDamage(p, dmg):
+    p["health"] -= dmg
+    getSocketByData(p).sendall(buildUpdateHealth(p["health"]))
+    broadCast(buildEntityStatus(p["EID"], 2))
+    broadCast(buildAnimation(p["EID"], 2))
+
+def createPlayer(sock, eid, username):
+    if onlinePlayers[sock]["zombie"] == True:
+        broadCast(buildMobSpawn(eid, 54, 5, 66, 5, 0, 0), sock)
+    else:
+        broadCast(buildNamedEntitySpawn(eid, f"{playerColors.get(username, '')}{username}", 5, 66, 5, 0, 0), sock)
+        broadCast(buildEntityEquipment(eid, 0, -1, 0), sock)
+        broadCast(buildEntityEquipment(eid, 1, -1, 0), sock)
+        broadCast(buildEntityEquipment(eid, 2, -1, 0), sock)
+        broadCast(buildEntityEquipment(eid, 3, -1, 0), sock)
+        broadCast(buildEntityEquipment(eid, 4, -1, 0), sock)
 
 def handle_packet(sock, packet_id):
     global EID
@@ -421,8 +515,11 @@ def handle_packet(sock, packet_id):
 
         log(f"{username} is logging into the server")
 
+        eid = EID
+        EID += 1
+        
         # Load world
-        response = buildLoginResponse()
+        response = buildLoginResponse(eid)
         sock.sendall(response)
         sock.sendall(buildPreChunk())
         sock.sendall(buildMapChunk())
@@ -434,25 +531,15 @@ def handle_packet(sock, packet_id):
             if sock in onlinePlayers or any(p["username"] == username for p in onlinePlayers.values()):
                 return "disconnect"
 
-            eid = EID
-            EID += 1
             onlinePlayers[sock] = {
                 "username": username,
-                "x": 0, "y": 66, "z": 0,
+                "x": 5, "y": 66, "z": 5,
                 "yaw": 0, "pitch": 0, "EID": eid,
-                "zombie": False
+                "zombie": False, "health": 20
             }
 
         # Send player model to all online players
-        if onlinePlayers[sock]["zombie"] == True:
-            broadCast(buildMobSpawn(eid, 54, 0, 66, 0, 0, 0), sock)
-        else:
-            broadCast(buildNamedEntitySpawn(eid, f"{playerColors.get(username, '')}{username}", 0, 66, 0, 0, 0), sock)
-            broadCast(buildEntityEquipment(eid, 0, -1, 0), sock)
-            broadCast(buildEntityEquipment(eid, 1, -1, 0), sock)
-            broadCast(buildEntityEquipment(eid, 2, -1, 0), sock)
-            broadCast(buildEntityEquipment(eid, 3, -1, 0), sock)
-            broadCast(buildEntityEquipment(eid, 4, -1, 0), sock)
+        createPlayer(sock, eid, username)
 
         # Load unloaded players for self.
         with players_lock:
@@ -492,25 +579,24 @@ def handle_packet(sock, packet_id):
     # Chat
     if packet_id == 0x03:
         message = read_string16(sock)
-        player  = onlinePlayers[sock]
         
         log(f"Chat Message: @{username}: {message}")
 
         if message.startswith("/"):
-            eid     = player["EID"]
-            _x      = player["x"]
-            _y      = player["y"]
-            _z      = player["z"]
-            _yaw    = player["yaw"]
-            _pitch  = player["pitch"]
+            eid     = p["EID"]
+            _x      = p["x"]
+            _y      = p["y"]
+            _z      = p["z"]
+            _yaw    = p["yaw"]
+            _pitch  = p["pitch"]
 
             if message == "/zombie":
-                if player is None:
+                if p is None:
                     return "disconect"
                 
                 broadCast(buildDestroyEntity(eid), sock)
                 
-                if player["zombie"] == True:
+                if p["zombie"] == True:
                     broadCast(buildNamedEntitySpawn(eid, f"{playerColors.get(username, '')}{username}", _x, _y, _z, _yaw, _pitch), sock)
                     broadCast(buildEntityEquipment(eid, 0, -1, 0), sock)
                     broadCast(buildEntityEquipment(eid, 1, -1, 0), sock)
@@ -521,7 +607,7 @@ def handle_packet(sock, packet_id):
                 else:
                     broadCast(buildMobSpawn(eid, 54, _x, _y, _z, _yaw, _pitch), sock)
 
-                player["zombie"] = not player["zombie"]
+                p["zombie"] = not p["zombie"]
             if message == "/explosion":
                 broadCast(buildExplosion(_x, _y, _z))
 
@@ -552,6 +638,8 @@ def handle_packet(sock, packet_id):
                     oPList.append(f"@{playerColors.get(data["username"], '')}{data["username"]}§r")
                 sock.sendall(struct.pack(">B", packet_id) + write_string16(f"| Online Players ({len(oPList)}) | {" ".join(oPList)}"))
 
+            if message == "/launch":
+                broadCast(buildEntityVelocity(p["EID"], 0, 2000, 0))
             return None
         
         message = f"@{playerColors.get(username, '')}{username}§r: {message}"
@@ -572,6 +660,10 @@ def handle_packet(sock, packet_id):
         p["x"] = x
         p["y"] = y
         p["z"] = z
+
+        if y < 0:
+            dealPlayerDamage(p, 3)
+
         broadCast(buildEntityTeleport(p["EID"], x, y, z, p["yaw"], p["pitch"]), sock)
         return None
     
@@ -582,6 +674,9 @@ def handle_packet(sock, packet_id):
 
         p["yaw"] = yaw
         p["pitch"] = pitch
+
+        if p["y"] < 0:
+            dealPlayerDamage(p, 3)
 
         broadCast(buildEntityTeleport(p["EID"], p["x"], p["y"], p["z"], yaw, pitch), sock)
 
@@ -602,6 +697,9 @@ def handle_packet(sock, packet_id):
         p["yaw"] = yaw
         p["pitch"] = pitch
 
+        if y < 0:
+            dealPlayerDamage(p, 3)
+
         broadCast(buildEntityTeleport(p["EID"], x, y, z, yaw, pitch), sock)
 
         return None
@@ -610,7 +708,7 @@ def handle_packet(sock, packet_id):
         id = read_int(sock)
         animate = read_byte(sock)
         if onlinePlayers[sock]["zombie"] == False:
-            broadCast(buildAnimation(onlinePlayers[sock]["EID"], animate))
+            broadCast(buildAnimation(onlinePlayers[sock]["EID"], animate), sock)
         return None
 
     if packet_id == 0x13:
@@ -641,7 +739,65 @@ def handle_packet(sock, packet_id):
             #sock.sendall(buildBlockChange(x,y,z,0,0))
         return None
 
+    if packet_id == 0x07:
+        user    = read_int(sock)
+        target  = read_int(sock)
+        lclick  = read_bool(sock)
 
+        px = p["x"]
+        pz = p["z"]
+        entity, data, eType = getEntityByEID(target)
+
+        tx = data["x"]
+        tz = data["z"]
+
+        # if px - tx < 1: vx = -1
+        # elif px-tx > 1: vx = +1
+        # else:           vx = 0
+
+        # if pz - tz < 1: vz = -1
+        # elif pz-tz > 1: vz = +1
+        # else:           vz = 0
+
+        dx = tx - px
+        dz = tz - pz
+        dist = math.hypot(dx, dz) or 1.0
+        strength = 5000
+        vx = int(dx / dist * strength)
+        vz = int(dz / dist * strength)
+
+        if lclick:
+            if eType == "player":
+                broadCast(buildEntityVelocity(data["EID"], vx, 1000, vx))
+                if data["health"] <= 0:
+                    broadCast(buildEntityStatus(data["EID"], 3))
+                    broadCast(buildDestroyEntity(data["EID"]), entity)
+                else:
+                    dealPlayerDamage(data, 1)
+            else:
+                data["health"] -= 1
+                broadCast(buildEntityVelocity(entity, vx, 1000, vz))
+                if data["health"] <= 0:
+                    broadCast(buildEntityStatus(entity, 3))
+                    broadCast(buildDestroyEntity(entity))
+                else:
+                    broadCast(buildEntityStatus(entity, 2))
+                    broadCast(buildAnimation(entity, 2))
+
+        return None
+
+    if packet_id == 0x09:
+        p["x"] = 5
+        p["y"] = 66
+        p["z"] = 6
+        p["yaw"] = 0
+        p["pitch"] = 0
+        p["health"] = 20
+
+        createPlayer(sock, p["EID"], p["username"])
+        sock.sendall(buildRespawn())               
+        return None
+    
     if packet_id == 0x65:
         return None
 

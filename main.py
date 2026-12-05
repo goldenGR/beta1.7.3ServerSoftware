@@ -1,57 +1,31 @@
 from datetime import datetime
+import time
+import json
 import math
+import random
 import socket
 import struct
 import os
 import threading
 import zlib
-
+from constants import instaBreakBlocks, blockIds, itemIds
+from worldGen import World
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
 host = ''
 port = 25565
 
+SERVER_SEED = 80085
+
 # BASIC START
 s.bind((host, port))
 s.listen(5)
 
-# Player structure
-{
-    socket:
-        {
-            "username": "username",
-            "x": 1,
-            "y": 1,
-            "z": 1,
-            "yaw": 0,
-            "pitch": 0,
-            "EID": 0,
-            "zombie": False,
-            "health": 0-20,
-            "inv": {"slot":[id, "count", "dmg"]}, # 1-44: slots, 55: mouse cursor
-            "currentSlot": 36
-        }
-}
-
-# Entity structure 
-{
-    "EID":{
-        "x": 1,
-        "y": 1,
-        "z": 1,
-        "yaw": 0,
-        "pitch": 0,
-        "health": 0-20
-    }
-}
 
 entitys         = {}
 onlinePlayers   = {}
 players_lock    = threading.Lock()
 EID             = 1
-
-
-instaBreakBlocks = [37, 38, 39, 40, 46]
 
 playerColors = {
     "golden": "§6",
@@ -83,64 +57,82 @@ def getSocketByData(data):
                 return sock
     return None
 
-def build_chunk():
-    blocks = bytearray(16 * 16 * 128)
-    metadata = bytearray(16384)
-    blocklight = bytearray(16384)
-    skylight = bytearray(16384)
+def isInPlayer(x, y, z):
+    for player in onlinePlayers.values():
+        if (math.floor(player["x"]) == x and (math.floor(player["y"]) == y or math.floor(player["y"]) + 1 == y)and math.floor(player["z"]) == z):
+            return True
+    return False
 
-    # Block layout: YZX
-    for x in range(16):
-        for z in range(16):
-            for y in range(128):
-                index = y + (z * 128) + (x * 128 * 16)
+# def build_chunk():
+#     blocks = bytearray(16 * 16 * 128)
+#     metadata = bytearray(16384)
+#     blocklight = bytearray(16384)
+#     skylight = bytearray(16384)
 
-                if y in (64, 65) and (x in (0, 15) or z in (0, 15)):
-                    blocks[index] = 85
-                if y == 63:
-                    blocks[index] = 2       # Grass
-                elif 60 <= y < 63:
-                    blocks[index] = 3       # Dirt
-                elif y < 60:
-                    blocks[index] = 1       # Stone
+#     # Block layout: YZX
+#     for x in range(16):
+#         for z in range(16):
+#             for y in range(128):
+#                 index = y + (z * 128) + (x * 128 * 16)
 
-                # Sky lighting: 15 above the surface
-                if y > 61:
-                    light_index = index // 2
-                    if index % 2 == 0:
-                        skylight[light_index] |= 0x0F
-                    else:
-                        skylight[light_index] |= 0xF0
+#                 if y in (64, 65) and (x in (0, 15) or z in (0, 15)):
+#                     blocks[index] = 85
+#                 if y == 63:
+#                     blocks[index] = 2       # Grass
+#                 elif 60 <= y < 63:
+#                     blocks[index] = 3       # Dirt
+#                 elif y < 60:
+#                     blocks[index] = 1       # Stone
 
-    return (blocks, metadata, blocklight, skylight)
+#                 # Sky lighting: 15 above the surface
+#                 if y > 61:
+#                     light_index = index // 2
+#                     if index % 2 == 0:
+#                         skylight[light_index] |= 0x0F
+#                     else:
+#                         skylight[light_index] |= 0xF0
 
-chunk = build_chunk()
+#     return (blocks, metadata, blocklight, skylight)
 
-def setBlock(x,y,z, block=0):
-    if not (0 <= x < 16 and 0 <= y < 128 and 0 <= z < 16):
+world = World(SERVER_SEED)
+
+chunks = {
+    # (0, 0): world.buildChunk(0, 0),
+    # (1, 0): world.buildChunk(1, 0),
+    # (1, 1): world.buildChunk(1, 1),
+    # (0, 1): world.buildChunk(0, 1),
+    # (2, 0): world.buildChunk(2, 0),
+    # (0, 2): world.buildChunk(0, 2),
+}
+for i in range(6):
+    for j in range(6):
+        chunks[(i, j)] = world.buildChunk(i, j)
+
+def setBlock(x, y, z, block=0):
+    if not (0 <= y < 128):
+        return 0
+    c = chunks.get((x >> 4, z >> 4))   # >> 4 floors correctly for negatives too
+    if c is None:
         return 0
 
-    b, m, bl, sl = chunk
-    index = y + (z * 128) + (x * 128 * 16)
+    b, m, bl, sl = c
+    index = y + ((z & 15) * 128) + ((x & 15) * 128 * 16)
     b[index] = block
 
-    # Bye bye metadata
     mi = index // 2
     if index % 2 == 0:
         m[mi] &= 0xF0
     else:
         m[mi] &= 0x0F
-
     return 1
 
-def getBlock(x,y,z):
-    if not (0 <= x < 16 and 0 <= y < 128 and 0 <= z < 16):
+def getBlock(x, y, z):
+    if not (0 <= y < 128):
         return 0
-
-    b, m, bl, sl = chunk
-    index = y + (z * 128) + (x * 128 * 16)
-
-    return b[index]
+    c = chunks.get((x >> 4, z >> 4))
+    if c is None:
+        return 0
+    return c[0][y + ((z & 15) * 128) + ((x & 15) * 128 * 16)]
 
 def newInv():
     return {i: [-1, 0, 0] for i in range(46)}
@@ -158,6 +150,19 @@ def removeOne(inv, slot):
         inv[slot] = [-1, 0, 0]
         return 1
     return 0
+
+SLOT_ORDER = (*range(36, 45), *range(9, 36)) 
+
+def getEmptyInvSlot(p, itemId=-1):
+    get = p["inv"].get
+    empty = None
+    for i in SLOT_ORDER:
+        item = get(i)
+        if item[0] == itemId and item[1] < 64:
+            return i
+        if empty is None and item[0] == -1:
+            empty = i
+    return empty
 
 def random_hex_string(length=6):
     return os.urandom(length).hex()
@@ -240,18 +245,14 @@ def buildSpawnPosition():
     )
     return struct.pack(">B", packetId) + payload
 
-def buildPreChunk():
+def buildPreChunk(x = 0, z = 0):
     packetId = 0x32;
-    x = 0
-    z = 0
     mode = 1
     payload = (struct.pack(">ii?", x, z, mode))
     
     return struct.pack(">B", packetId) + payload
 
-def buildMapChunk():
-    x = 0
-    z = 0
+def buildMapChunk(x, z, chunk):
     b, m, bl, sl  = chunk
     raw = bytes(b+m+bl+sl)
     compressed = zlib.compress(raw)
@@ -515,6 +516,16 @@ def buildSetSlot(window, slot, iiD, count, uses):
 
     return bytes([packet_id]) + payload
 
+def buildCollectItem(iEID, pEID):
+    packet_id = 0x16
+    payload = struct.pack(
+        ">ii",
+        iEID,
+        pEID
+    )
+
+    return bytes([packet_id]) + payload
+
 def broadCast(packet, exclude=None):
     with players_lock:
         targets = list(onlinePlayers.items())
@@ -557,6 +568,57 @@ def createPlayer(sock, eid, username):
     # broadCast(buildEntityEquipment(eid, 3, leggSlot[0], leggSlot[2]), sock)
     # broadCast(buildEntityEquipment(eid, 4, feetSlot[0], feetSlot[2]), sock)
 
+def addEntity(eid, type, x, y, z, yaw = 0, pitch = 0, health = 20, item = False): # -1 -> Item
+    entitys[eid] = {
+        "type": type,
+        "x": x, "y": y, "z": z,
+        "yaw": yaw, "pitch": pitch,
+        "health": health, "item": item
+    }
+    if not item:
+        broadCast(buildMobSpawn(eid, type, x, y, z, yaw, pitch))
+    return entitys[eid]
+
+def checkForItemPickup(x, y, z):
+    items = {}
+    for eid, entity in entitys.items():
+        if not entity["item"]:
+            continue
+        _x, _y, _z = entity["x"], entity["y"], entity["z"]
+        distance = math.sqrt((x-_x)**2 + (y-_y)**2 + (z-_z)**2)
+        if distance <= 1.425:
+            items[eid] = entity["type"]
+    return items
+
+def badApple():
+    with open("frames_16x16.json") as f:
+        frames = json.load(f)
+    print(len(frames), "frames")
+
+    H = len(frames[0])
+    WHITE, BLACK = 42, 49
+    FRAME_DELAY = 4 / (30)
+    startx, starty, z = 0, 65, 14
+
+    prev = None
+    t0 = time.time()
+    for i, frame in enumerate(frames):
+        for y, row in enumerate(frame):
+            wy = starty + (H - 1 - y)          # flip vertically
+            prev_row = prev[y] if prev else None
+            for x, px in enumerate(row):
+                if prev_row is not None and prev_row[x] == px:
+                    continue                    # unchanged, skip
+                block = WHITE if px else BLACK
+                if setBlock(startx + x, wy, z, block) != 0:
+                    broadCast(buildBlockChange(startx + x, wy, z, block, 0))
+        prev = frame
+
+        # sleep until the absolute deadline for the next frame
+        delay = t0 + (i + 1) * FRAME_DELAY - time.time()
+        if delay > 0:
+            time.sleep(delay)
+
 def handle_packet(sock, packet_id):
     global EID
     global onlinePlayers
@@ -586,8 +648,9 @@ def handle_packet(sock, packet_id):
         # Load world
         response = buildLoginResponse(eid)
         sock.sendall(response)
-        sock.sendall(buildPreChunk())
-        sock.sendall(buildMapChunk())
+        for (cx, cz), c in chunks.items():
+            sock.sendall(buildPreChunk(cx, cz))
+            sock.sendall(buildMapChunk(cx, cz, c))
         sock.sendall(buildSpawnPosition())
         sock.sendall(buildPlayerPositionAndLook())
 
@@ -728,10 +791,23 @@ def handle_packet(sock, packet_id):
                     return None
 
                 item = int(args[1])
+                if (item not in itemIds) and (item not in blockIds):
+                    sock.sendall(struct.pack(">B", packet_id) + write_string16(f"§4 Error: Item with id {item} does not exist."))
+                    return None
+
                 count = int(args[2])
 
-                setInv(p,36, item , count, 0)
-                sock.sendall(buildSetSlot(0, 36, item, count, 0))
+                emptySlot = getEmptyInvSlot(p)
+                if emptySlot != None:
+                    setInv(p, emptySlot, item , count, 0)
+                    sock.sendall(buildSetSlot(0, emptySlot, item, count, 0))
+                    sock.sendall(buildCollectItem(0, p["EID"])) #animation
+                    return None
+
+                sock.sendall(struct.pack(">B", packet_id) + write_string16(f"§4!! Inventory Full !!!"))
+            if message == "/badApple":
+                threading.Thread(target=badApple, daemon=True).start()
+                return None
 
             return None
         
@@ -758,6 +834,26 @@ def handle_packet(sock, packet_id):
             dealPlayerDamage(p, 3)
 
         broadCast(buildEntityTeleport(p["EID"], x, y, z, p["yaw"], p["pitch"]), sock)
+
+        itemsCanBePicked = checkForItemPickup(x, y, z)
+
+        if itemsCanBePicked == {}:
+            return None
+        
+        for eid, id in itemsCanBePicked.items():
+            eIS = getEmptyInvSlot(p, id)
+            if eIS is None:
+                return None
+            
+            if p["inv"][eIS][0] == id:
+                p["inv"][eIS][1] += 1 # TO-DO NEED TO CHANGE TO ITEM COUNT!
+            else:
+                p["inv"][eIS] = [id, 1, 0]
+            entitys.pop(eid, None)
+            sock.sendall(buildSetSlot(0, eIS, id, p["inv"][eIS][1], 0)) # add item into inv
+            broadCast(buildCollectItem(eid, p["EID"])) #animation
+            broadCast(buildDestroyEntity(eid)) # delete entity
+
         return None
     
     if packet_id == 0x0C:
@@ -829,7 +925,17 @@ def handle_packet(sock, packet_id):
                 broadCast(buildBlockChange(x,y,z,0,0))
                 eid = EID
                 EID += 1
-                broadCast(buildPickupSpawn(eid, blockId, 1, 1, x, y+1, z, 1, 1, 1))
+                motion_x = random.random() * 0.2 - 0.1   # -0.1 .. 0.1
+                motion_y = 0.2
+                motion_z = random.random() * 0.2 - 0.1
+                addEntity(eid, blockId, x, y, z, 0, 0, 20, [blockId, 0, 1])
+                broadCast(buildPickupSpawn(
+                    eid, blockId, 1, 1, x, y + 1, z, 0, 0, 0
+                    # int(motion_x * 128),   # -12 .. 12
+                    # int(motion_y * 128),   # always 25
+                    # int(motion_z * 128),   # -12 .. 12
+                ))
+
             #sock.sendall(buildBlockChange(x,y,z,0,0))
         return None
 
@@ -866,6 +972,7 @@ def handle_packet(sock, packet_id):
                 if data["health"] <= 0:
                     broadCast(buildEntityStatus(data["EID"], 3))
                     broadCast(buildDestroyEntity(data["EID"]), entity)
+                    data["inv"] = newInv()
                 else:
                     dealPlayerDamage(data, 1)
             else:
@@ -874,6 +981,7 @@ def handle_packet(sock, packet_id):
                 if data["health"] <= 0:
                     broadCast(buildEntityStatus(entity, 3))
                     broadCast(buildDestroyEntity(entity))
+                    data["inv"] = newInv()
                 else:
                     broadCast(buildEntityStatus(entity, 2))
                     broadCast(buildAnimation(entity, 2))
@@ -908,6 +1016,7 @@ def handle_packet(sock, packet_id):
         
         ammount = read_byte(sock)
         damage  = read_short(sock)
+        cs = p["currentSlot"]
 
         oy, ox, oz = 0, 0 ,0
 
@@ -922,8 +1031,12 @@ def handle_packet(sock, packet_id):
         y += oy
         z += oz
 
+        if isInPlayer(x, y, z):
+            broadCast(buildSetSlot(0, cs, p["inv"][cs][0], p["inv"][cs][1] ,p["inv"][cs][2])) # Regive the item.
+            sock.sendall(buildBlockChange(x, y, z, getBlock(x, y, z), 0)) # Resset the block.
+            return None
+        
         if setBlock(x, y, z, id) !=0:
-            cs = p["currentSlot"]
             if removeOne(p["inv"], cs) == 1:
                 broadCast(buildSetSlot(0, cs, -1, 0 ,0))
                 broadCast(buildEntityEquipment(p["EID"], 0, -1, 0), sock)
@@ -932,7 +1045,7 @@ def handle_packet(sock, packet_id):
 
         return None
 
-    if packet_id == 0x66:
+    if packet_id == 0x66: # Slot click.
         windowId    = read_byte(sock)
         slot        = read_short(sock)
         rC          = read_byte(sock)
@@ -951,10 +1064,15 @@ def handle_packet(sock, packet_id):
         cd = p["inv"][45][2]
 
         if (windowId == 0 or windowId == -1) and rC != 1 and shift != 1:
-            p["inv"][slot] = [ci, cc, cd]
-            p["inv"][45] = [iiD, count, damage]
-            sock.sendall(buildSetSlot(0, slot, ci, cc, cd))
-            sock.sendall(buildSetSlot(-1, -1, iiD, count, damage))
+            if p["inv"][slot][0] == p["inv"][45][0]:
+                p["inv"][slot][1] += p["inv"][45][1]
+                p["inv"][45] = [-1, 0, 0]
+                # add em tgether
+            else:
+                p["inv"][slot] = [ci, cc, cd]
+                p["inv"][45] = [iiD, count, damage]
+            sock.sendall(buildSetSlot(0, slot, p["inv"][slot][0], p["inv"][slot][1], p["inv"][slot][2]))
+            sock.sendall(buildSetSlot(-1, -1, p["inv"][45][0], p["inv"][45][1], p["inv"][45][2]))
             
 
         return None 
@@ -989,13 +1107,13 @@ def handle_client(c, addr):
                     c.sendall(bytes([0x00]))
                     t = 1
                 t +=1
-            except Exception as e:
-                # log(e)
-                # if e == "Client disconnected":
-                #     c.close()
-                pass
             except ConnectionError:
                 break
+            except Exception as e:
+                log(f"Error: {e}")
+                # if e == "Client disconnected":
+                #     c.close()
+                # pass
     finally:
         player = onlinePlayers.get(c)
         if player is not None:
@@ -1005,8 +1123,11 @@ def handle_client(c, addr):
                 onlinePlayers.pop(c, None)
         c.close()
 
+def sLoop():
+    pass
 
 def main():
+    #serverLoop = threading.Thread(target=sLoop, daemon=True)
     while True:
         c, addr = s.accept()
         t = threading.Thread(target=handle_client, args=(c, addr), daemon=True)
